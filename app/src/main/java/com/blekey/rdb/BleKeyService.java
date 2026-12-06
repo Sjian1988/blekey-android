@@ -21,8 +21,10 @@ import android.bluetooth.le.ScanFilter;
 import android.bluetooth.le.ScanRecord;
 import android.bluetooth.le.ScanResult;
 import android.bluetooth.le.ScanSettings;
+import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
@@ -77,6 +79,8 @@ public class BleKeyService extends Service {
     public static final String STATE_DISCOVERING = "discovering";
     public static final String STATE_AUTHING = "authing";
     public static final String STATE_READY = "ready";
+    /** 手机蓝牙被关掉 —— 和「连接失败」区分开: 这不是车机的问题, 用户开蓝牙就好。 */
+    public static final String STATE_BT_OFF = "bt_off";
     public static final String STATE_NEED_UNBIND = "need_unbind";
     public static final String STATE_NEED_CONFIRM = "need_confirm";
     public static final String STATE_FAIL = "fail";
@@ -90,6 +94,13 @@ public class BleKeyService extends Service {
 
     private static final int NOTIF_ID = 8081;
     private static final String CHANNEL = "blekey";
+
+    /**
+     * 低电量提醒用独立通知 id 和独立通道: 常驻通知是 IMPORTANCE_LOW(静音、不弹),
+     * 提醒得能出声, 混在一条通道里只能二选一。
+     */
+    private static final int NOTIF_ID_LOW = 8082;
+    private static final String CHANNEL_LOW = "blekey_low";
 
     private final Handler h = new Handler(Looper.getMainLooper());
     private final ArrayDeque<byte[]> txq = new ArrayDeque<byte[]>();
@@ -105,6 +116,12 @@ public class BleKeyService extends Service {
     private int verifyFails;        // 本轮连接里密钥校验连续失败次数, 成功后归零
     /** 让位给原 App 的截止时间戳。 */
     private long yieldUntil;
+
+    /** 本次连接是否已经就低电量提示过一次(每次连上重置)。 */
+    private boolean lowAlerted;
+
+    /** 手机蓝牙开关的监听: 关蓝牙时 GATT 回调不一定来, 必须靠这个广播兜住状态。 */
+    private BroadcastReceiver btStateReceiver;
 
     /* 握手必须严格串行: GATT 同一时刻只接受一个操作, 并发会直接返回 busy */
     private boolean connected;
@@ -223,9 +240,83 @@ public class BleKeyService extends Service {
         BluetoothManager bm = (BluetoothManager) getSystemService(Context.BLUETOOTH_SERVICE);
         adapter = bm == null ? null : bm.getAdapter();
         createChannel();
+        registerBtStateReceiver();
         // 把周期任务和闹钟都挂上: 进程万一被清掉, 由它们把服务拉回来
         KeepAlive.install(this);
     }
+
+    /**
+     * 监听手机蓝牙开关。
+     *
+     * 不加这个会有一类假状态: 用车过程中把蓝牙关掉, 系统的 GATT 断开回调经常
+     * 不送达(蓝牙进程被一起杀了), 服务里的 state 就永远停在 ready, 界面一直显示
+     * 「已连接」, 直到下次进程重启。关蓝牙是用户能直接观察到的动作, 只能靠广播兜住。
+     */
+    private void registerBtStateReceiver() {
+        btStateReceiver = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context c, Intent i) {
+                int st = i.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR);
+                Log.i(TAG, "bt state -> " + st);
+                if (st == BluetoothAdapter.STATE_TURNING_OFF || st == BluetoothAdapter.STATE_OFF) {
+                    onBluetoothOff();
+                } else if (st == BluetoothAdapter.STATE_ON) {
+                    onBluetoothOn();
+                }
+            }
+        };
+        IntentFilter f = new IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED);
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(btStateReceiver, f, Context.RECEIVER_NOT_EXPORTED);
+        } else {
+            registerReceiver(btStateReceiver, f);
+        }
+    }
+
+    /** 蓝牙被关: 立刻收掉连接和重连任务, 状态改成「蓝牙已关闭」, 不再空转。 */
+    private void onBluetoothOff() {
+        // 蓝牙都没了, 重连任务再跑也只是每 2 秒刷一遍失败
+        h.removeCallbacks(reconnectTask);
+        h.removeCallbacks(btOnConnectTask);
+        ready = false;
+        connected = false;
+        resetHandshake();
+        if (gatt != null) {
+            try {
+                gatt.close();
+            } catch (Exception ignored) {
+            }
+            gatt = null;
+        }
+        setState(STATE_BT_OFF, "蓝牙已关闭, 打开后自动重连");
+    }
+
+    /** 蓝牙重新打开: 重新走一遍 autoConnect 白名单, 车机在附近就会自己连上。 */
+    private void onBluetoothOn() {
+        if (Prefs.keypass(this).length() < 32 || Prefs.addr(this).length() == 0) {
+            setState(STATE_IDLE, "还没有配对车机, 请先搜索并配对");
+            return;
+        }
+        if (!Prefs.autoConnect(this)) {
+            setState(STATE_IDLE, "蓝牙已开启, 等待手动连接");
+            return;
+        }
+        // 蓝牙重启后适配器对象可能换了, 取一次新的再连。
+        // 延迟 800ms: STATE_ON 到达时蓝牙协议栈往往还没就绪, 立刻 connectGatt 会拿到 null。
+        BluetoothManager bm = (BluetoothManager) getSystemService(Context.BLUETOOTH_SERVICE);
+        adapter = bm == null ? null : bm.getAdapter();
+        h.removeCallbacks(btOnConnectTask);
+        h.postDelayed(btOnConnectTask, 800);
+    }
+
+    private final Runnable btOnConnectTask = new Runnable() {
+        public void run() {
+            if (!running) {
+                return;
+            }
+            connect();
+        }
+    };
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
@@ -288,6 +379,8 @@ public class BleKeyService extends Service {
             gatt = null;
         }
         setState(STATE_IDLE, "已停止");
+        // 用户主动停止就把低电量提醒一起撤掉, 不要留一条点不动的通知
+        cancelLowPowerNotification();
         // 用户主动停止就不要再被兜底拉起来
         KeepAlive.uninstall(this);
     }
@@ -314,7 +407,7 @@ public class BleKeyService extends Service {
             return;
         }
         if (adapter == null || !adapter.isEnabled()) {
-            setState(STATE_FAIL, "蓝牙未开启");
+            setState(STATE_BT_OFF, "蓝牙已关闭, 打开后自动重连");
             return;
         }
         if (gatt != null) {
@@ -352,6 +445,12 @@ public class BleKeyService extends Service {
         } catch (Exception ignored) {
         }
         gatt = dev.connectGatt(this, !direct, callback, BluetoothDevice.TRANSPORT_LE);
+        if (gatt == null) {
+            // 蓝牙协议栈还没就绪(刚开蓝牙时常见)或权限被撤, 交给重连任务再试
+            Log.w(TAG, "connectGatt returned null, retry later");
+            setState(STATE_CONNECTING, "蓝牙还没就绪, 稍后重试");
+            scheduleReconnect();
+        }
     }
 
     private final BluetoothGattCallback callback = new BluetoothGattCallback() {
@@ -366,6 +465,8 @@ public class BleKeyService extends Service {
             }
             if (newState == BluetoothProfile.STATE_CONNECTED) {
                 connected = true;
+                // 新的一次连接: 低电量提醒重新算一次
+                lowAlerted = false;
                 resetHandshake();
                 h.post(new Runnable() {
                     public void run() {
@@ -583,6 +684,11 @@ public class BleKeyService extends Service {
     private final Runnable reconnectTask = new Runnable() {
         public void run() {
             if (!Prefs.autoConnect(BleKeyService.this)) {
+                return;
+            }
+            // 蓝牙是关着的就别再重试了: 状态照实写, 等 STATE_ON 广播来再连
+            if (adapter == null || !adapter.isEnabled()) {
+                setState(STATE_BT_OFF, "蓝牙已关闭, 打开后自动重连");
                 return;
             }
             if (yielding()) {
@@ -1160,8 +1266,77 @@ public class BleKeyService extends Service {
             Prefs.put(this, Prefs.K_CHARGING, info.charging);
         }
         Prefs.put(this, Prefs.K_POWER_TS, System.currentTimeMillis());
+        // 连上车机读到电量: 低于 80% 就发一条通知栏提醒(同一次连接只发一条)
+        checkLowPower(info.power);
         // 刷新通知栏里的电量, 并通知界面
         setState(state, detail);
+    }
+
+    /* ------------------------------ 低电量提醒 ------------------------------ */
+
+    /**
+     * 每次连上车机读到电量时判断一次: 低于 {@link Prefs#LOW_POWER_PCT} 就发一条通知栏提醒。
+     *
+     * 同一次连接里系统信息会被读回多次(鉴权后一次、界面刷新再补一次), 用
+     * {@link #lowAlerted} 挡一下, 保证一次连接只提示一条; 重新连上时会置回 false,
+     * 所以「每次连接提示一次」的语义是准的。
+     */
+    private void checkLowPower(int power) {
+        if (power < 0) {
+            return;
+        }
+        if (power >= Prefs.LOW_POWER_PCT) {
+            // 电量正常: 顺便撤掉上回留下的提醒
+            cancelLowPowerNotification();
+            return;
+        }
+        if (lowAlerted) {
+            return;
+        }
+        try {
+            NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm != null) {
+                nm.notify(NOTIF_ID_LOW, buildLowPowerNotification());
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "low power notify fail", t);
+            return;
+        }
+        lowAlerted = true;
+        Log.i(TAG, "low power alert: " + power + "%");
+    }
+
+    private Notification buildLowPowerNotification() {
+        Notification.Builder b;
+        if (Build.VERSION.SDK_INT >= 26) {
+            b = new Notification.Builder(this, CHANNEL_LOW);
+        } else {
+            b = new Notification.Builder(this);
+            b.setPriority(Notification.PRIORITY_DEFAULT);
+        }
+        int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+        if (Build.VERSION.SDK_INT >= 23) {
+            flags |= PendingIntent.FLAG_IMMUTABLE;
+        }
+        PendingIntent pi = PendingIntent.getActivity(
+                this, 2, new Intent(this, MainActivity.class), flags);
+        b.setContentTitle("车机电量不足")
+                .setContentText("电量低于 " + Prefs.LOW_POWER_PCT + "%, 请及时充电")
+                .setSmallIcon(R.drawable.ic_stat_blekey)
+                .setContentIntent(pi)
+                .setAutoCancel(true);
+        if (Build.VERSION.SDK_INT < 26) {
+            b.setDefaults(Notification.DEFAULT_SOUND | Notification.DEFAULT_VIBRATE);
+        }
+        return b.build();
+    }
+
+    /** 撤掉低电量提醒: 电量回到 80% 以上, 或用户主动停止服务时调用。 */
+    private void cancelLowPowerNotification() {
+        NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+        if (nm != null) {
+            nm.cancel(NOTIF_ID_LOW);
+        }
     }
 
     /** 电量的一句话描述, 给通知栏和界面共用。没读到过返回 null。 */
@@ -1331,6 +1506,15 @@ public class BleKeyService extends Service {
                         CHANNEL, "车钥匙连接", NotificationManager.IMPORTANCE_LOW);
                 ch.setShowBadge(false);
                 nm.createNotificationChannel(ch);
+
+                // 低电量提醒单独一条通道: 常驻连接通知是静音的, 提醒必须能出声/震动,
+                // 混在一条通道里就必然二选一。用户也能单独把它关掉。
+                NotificationChannel low = new NotificationChannel(
+                        CHANNEL_LOW, "车机低电量提醒", NotificationManager.IMPORTANCE_DEFAULT);
+                low.setDescription("车机电量低于 " + Prefs.LOW_POWER_PCT + "% 时在通知栏提醒");
+                low.enableVibration(true);
+                low.setShowBadge(true);
+                nm.createNotificationChannel(low);
             }
         }
     }
@@ -1403,6 +1587,13 @@ public class BleKeyService extends Service {
     public void onDestroy() {
         running = false;
         h.removeCallbacksAndMessages(null);
+        if (btStateReceiver != null) {
+            try {
+                unregisterReceiver(btStateReceiver);
+            } catch (Exception ignored) {
+            }
+            btStateReceiver = null;
+        }
         stopScan();
         if (gatt != null) {
             try {

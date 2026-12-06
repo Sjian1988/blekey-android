@@ -188,7 +188,7 @@ public class MainActivity extends Activity {
     /**
      * 支持外部注入绑定参数, 用于把原 App 已有的设备密钥搬到本 App:
      *   adb shell am start -n com.blekey.rdb/.MainActivity \
-     *       --es setkey <32位hex> [--es setaddr AA:BB:CC:DD:EE:FF] [--es setserial 001122aabbcc]
+     *       --es setkey <32位hex> [--es setaddr FA:D0:..] [--es setserial d0c9..]
      * 车机只认一把 deviceKey, 只要拿到原 App 那把, 就不需要解绑或车机重置。
      */
     private void applyIntentOverrides(Intent it) {
@@ -291,6 +291,13 @@ public class MainActivity extends Activity {
         refreshPower();
         // 从服务里回填当前状态, 否则重建界面后要等下一次广播才对得上
         updateStateText(BleKeyService.lastState(), BleKeyService.lastDetail());
+        // 服务可能还停在旧状态(比如蓝牙是刚关的, 或者服务被系统杀了), 开屏按实际开关兜一次
+        BluetoothManager bm = (BluetoothManager) getSystemService(Context.BLUETOOTH_SERVICE);
+        BluetoothAdapter ad = bm == null ? null : bm.getAdapter();
+        if (ad == null || !ad.isEnabled()) {
+            updateStateText(BleKeyService.STATE_BT_OFF, "蓝牙已关闭, 打开后自动重连");
+            return;
+        }
         // 电量会随时间走, 每次回到界面顺手让车机重报一次(服务里做了 3 秒防抖)
         if (BleKeyService.STATE_READY.equals(BleKeyService.lastState())
                 && System.currentTimeMillis() - Prefs.powerTs(this) > 60 * 1000L) {
@@ -1320,6 +1327,10 @@ public class MainActivity extends Activity {
         } else if (BleKeyService.STATE_FAIL.equals(s)) {
             dotColor = Ui.RED;
             active = false;
+        } else if (BleKeyService.STATE_BT_OFF.equals(s)) {
+            // 用户自己关的蓝牙, 不算故障: 用琥珀色提示"动一下手就好"
+            dotColor = Ui.AMBER;
+            active = false;
         } else if (BleKeyService.STATE_NEED_UNBIND.equals(s)
                 || BleKeyService.STATE_NEED_CONFIRM.equals(s)) {
             dotColor = Ui.AMBER;
@@ -1347,7 +1358,7 @@ public class MainActivity extends Activity {
         }
 
         // 主文案只放状态名(已连接/正在连接/连接失败…)。
-        // 早先是直接拿 detail 当主文案, 连不上时 "AA:BB:CC:DD:EE:FF (等待靠近)"
+        // 早先是直接拿 detail 当主文案, 连不上时 "FA:D0:95:06:4A:D9 (等待靠近)"
         // 剥掉括号就只剩一串地址, 顶在界面最显眼的位置像 Bug。
         tvState.setText(stateLabel(s));
         tvState.setTextColor(dotColor == Ui.HINT ? Ui.SUB : dotColor);
@@ -1371,6 +1382,9 @@ public class MainActivity extends Activity {
     private String stateLabel(String s) {
         if (BleKeyService.STATE_READY.equals(s)) {
             return "已连接";
+        }
+        if (BleKeyService.STATE_BT_OFF.equals(s)) {
+            return "蓝牙已关闭";
         }
         if (BleKeyService.STATE_FAIL.equals(s)) {
             return "连接失败";
@@ -1399,6 +1413,10 @@ public class MainActivity extends Activity {
      * 再跟着飘一行地址只会让人以为出错了。
      */
     private String noteOf(String s, String d) {
+        // 主文案已经是「蓝牙已关闭」, 副文案再把整句照抄一遍就是复读
+        if (BleKeyService.STATE_BT_OFF.equals(s)) {
+            return "打开后自动重连";
+        }
         if (d == null) {
             return subText(s);
         }
@@ -1415,6 +1433,9 @@ public class MainActivity extends Activity {
     }
 
     private String subText(String s) {
+        if (BleKeyService.STATE_BT_OFF.equals(s)) {
+            return "打开手机蓝牙后会自动重连";
+        }
         if (BleKeyService.STATE_FAIL.equals(s)) {
             return "请检查蓝牙开关与车机电源";
         }

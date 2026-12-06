@@ -2,7 +2,7 @@
 
 一个只做「靠近车机自动连上 + 一键解锁」的最小 Android 客户端。它不替代原厂 App 的刷固件、改设置等功能，只接管蓝牙连接这一件事。
 
-![version](https://img.shields.io/badge/version-1.4-0F766E)
+![version](https://img.shields.io/badge/version-1.7-0F766E)
 ![platform](https://img.shields.io/badge/Android-6.0%2B%20(API%2023)-3DDC84)
 ![license](https://img.shields.io/badge/license-Apache--2.0-blue)
 ![status](https://img.shields.io/badge/status-public-brightgreen)
@@ -37,7 +37,9 @@
 - **让位机制**：一键断开 10 分钟，让原厂 App 可以刷固件或改设置，超时自动接管回来
 - **舒适进入阈值**：读取并由车机执行距离判断，App 只负责下发阈值与回读校准
 - **车机电量 / 电压**：从系统信息同步的 TLV 响应里解析，环形电量 + 电压 + 更新时间
+- **低电量提醒**：每次连上车机读到电量时判断一次，低于 80% 在通知栏提醒（走独立静音之外的通知通道，可单独关闭）
 - **运行日志**：每一帧收发的原始 hex 都可在 App 内查看，方便对照协议排查
+- **蓝牙开关感知**：关掉手机蓝牙后状态立刻变为「蓝牙已关闭」，重新打开后自动重连，不会停在假的「已连接」
 - **双主题**：跟随系统深色模式，设计令牌集中在 `Ui.java`
 - **纯代码 UI**：无布局 XML，界面全部由 Java 绘制，`res/` 只有图标资源
 
@@ -48,13 +50,13 @@
 **推荐从 [Releases](https://github.com/Sjian1988/blekey-android/releases/latest) 下载**，那里是按版本归档的正式产物，附 SHA-256 校验值：
 
 ```
-https://github.com/Sjian1988/blekey-android/releases/download/v1.4/BleKey-1.4.apk
+https://github.com/Sjian1988/blekey-android/releases/download/v1.7/BleKey-1.7.apk
 ```
 
 仓库 `release/` 目录同步保留最新一份，方便直接取用：
 
 ```bash
-adb install -r release/BleKey-1.4.apk
+adb install -r release/BleKey-1.7.apk
 ```
 
 也可以把 APK 传到手机上点安装（需允许「安装未知来源」）。包名 `com.blekey.rdb`，与原厂 App 不同，可以共存。
@@ -140,7 +142,7 @@ blekey-android/
 
 - [x] 协议文档与抓包示例完成脱敏复核
 - [x] 完成第三方商标 / 名称使用声明后转为公开仓库
-- [x] 通过 GitHub Releases 按版本分发（当前 [v1.4](https://github.com/Sjian1988/blekey-android/releases/tag/v1.4)）
+- [x] 通过 GitHub Releases 按版本分发（当前 [v1.7](https://github.com/Sjian1988/blekey-android/releases/tag/v1.7)）
 - [ ] 补充多车型 / 多车盒固件版本的兼容性说明
 - [ ] 补充英文 README 与 Contribution Guide
 - [ ] 用正式发布证书替换调试签名

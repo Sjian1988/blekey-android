@@ -42,6 +42,9 @@ public final class Prefs {
     public static final String K_CHARGING  = "charging";     // 0 未充电 / 1 充电中
     public static final String K_POWER_TS  = "power_ts";     // 读到的时间, ms
 
+    /** 车机电量低于这个百分比时, 在通知栏提醒一次。 */
+    public static final int LOW_POWER_PCT = 80;
+
     /** 原车机配置「开锁按 2 次, 间隔 1 秒」, 连发两帧的间隔。 */
     public static final int UNLOCK_GAP_MS = 1000;
 
